@@ -29,7 +29,6 @@
 
 #include <stdio.h>
 #include <stdlib.h>
-#include <unistd.h>
 #include <errno.h>
 #include <string.h>
 #include <stdint.h>
@@ -41,6 +40,11 @@
 #define MAX_EXPANSION_RATIO 100ULL
 #define DBF_MIN_HEADER_SIZE 32U
 #define DBF_HEADER_SLACK_BYTES 4096ULL
+
+struct in_state {
+    FILE          *input;
+    unsigned char  hold[CHUNK];
+};
 
 struct out_state {
     FILE     *output;
@@ -67,7 +71,11 @@ static struct PyModuleDef datasusmodule = {
     "tools for handling datasus (*.dbc) files", // module documentation, may be NULL
     -1,          // size of per-interpreter state of the module,
                  // or -1 if the module keeps state in global variables.
-    DatasusMethods
+    DatasusMethods,
+    NULL,
+    NULL,
+    NULL,
+    NULL
 };
 
 
@@ -81,27 +89,16 @@ PyInit_datasus(void)
         return NULL;
 
     DatasusError = PyErr_NewException("datasus.error", NULL, NULL);
-    Py_XINCREF(DatasusError);
-    if (PyModule_AddObject(m, "error", DatasusError) < 0) {
-        Py_XDECREF(DatasusError);
+    if (DatasusError == NULL || PyModule_AddObjectRef(m, "error", DatasusError) < 0) {
         Py_CLEAR(DatasusError);
         Py_DECREF(m);
         return NULL;
     }
 
-    PyObject *default_cap = PyLong_FromUnsignedLongLong(DBASE3_MAX_OUTPUT_BYTES);
-    if (default_cap == NULL || PyModule_AddObject(m, "DEFAULT_MAX_OUTPUT_BYTES", default_cap) < 0) {
-        Py_XDECREF(default_cap);
-        Py_XDECREF(DatasusError);
-        Py_CLEAR(DatasusError);
-        Py_DECREF(m);
-        return NULL;
-    }
-
-    PyObject *max_ratio = PyLong_FromUnsignedLongLong(MAX_EXPANSION_RATIO);
-    if (max_ratio == NULL || PyModule_AddObject(m, "MAX_EXPANSION_RATIO", max_ratio) < 0) {
-        Py_XDECREF(max_ratio);
-        Py_XDECREF(DatasusError);
+    if (PyModule_Add(m, "DEFAULT_MAX_OUTPUT_BYTES",
+                     PyLong_FromUnsignedLongLong(DBASE3_MAX_OUTPUT_BYTES)) < 0 ||
+        PyModule_Add(m, "MAX_EXPANSION_RATIO",
+                     PyLong_FromUnsignedLongLong(MAX_EXPANSION_RATIO)) < 0) {
         Py_CLEAR(DatasusError);
         Py_DECREF(m);
         return NULL;
@@ -110,12 +107,12 @@ PyInit_datasus(void)
     return m;
 }
 
-/* Input file helper function */
+/* Reentrant input file helper function (per-call buffer in struct in_state) */
 static unsigned inf(void *how, unsigned char **buf) {
-    static unsigned char hold[CHUNK];
+    struct in_state *st = (struct in_state *)how;
 
-    *buf = hold;
-    return fread(hold, 1, CHUNK, (FILE *)how);
+    *buf = st->hold;
+    return (unsigned)fread(st->hold, 1, CHUNK, st->input);
 }
 
 /* Parse optional max_output_bytes: None = format-grounded guard, >0 = explicit cap, 0 = unlimited */
@@ -132,24 +129,10 @@ static int parse_max_output_bytes(PyObject *obj, int *has_explicit_cap, int *unl
         return -1;
     }
 
-    PyObject *zero = PyLong_FromLong(0);
-    if (zero == NULL) {
-        return -1;
-    }
-    int is_neg = PyObject_RichCompareBool(obj, zero, Py_LT);
-    Py_DECREF(zero);
-    if (is_neg < 0) {
-        return -1;
-    }
-    if (is_neg == 1) {
-        PyErr_SetString(PyExc_ValueError, "max_output_bytes must be >= 0");
-        return -1;
-    }
-
-    unsigned long long val = PyLong_AsUnsignedLongLong(obj);
-    if (val == (unsigned long long)-1 && PyErr_Occurred()) {
+    uint64_t val = 0;
+    if (PyLong_AsUInt64(obj, &val) < 0) {
         if (PyErr_ExceptionMatches(PyExc_OverflowError)) {
-            PyErr_SetString(PyExc_ValueError, "max_output_bytes exceeds 64-bit unsigned integer range");
+            PyErr_SetString(PyExc_ValueError, "max_output_bytes must be between 0 and UINT64_MAX");
         }
         return -1;
     }
@@ -158,7 +141,7 @@ static int parse_max_output_bytes(PyObject *obj, int *has_explicit_cap, int *unl
     if (val == 0) {
         *unlimited = 1;
     } else {
-        *explicit_cap = (uint64_t)val;
+        *explicit_cap = val;
     }
     return 0;
 }
@@ -188,6 +171,7 @@ static int _decompress(FILE* input, FILE* output, int has_explicit_cap, int unli
     uint64_t         input_size = 0;
     uint64_t         effective_max = 0;
     const char      *limit_reason = "decompressed output exceeds maximum allowed size";
+    struct in_state  in_st;
     struct out_state out_st;
 
     /* Determine compressed input file size for expansion-ratio guard */
@@ -306,13 +290,15 @@ static int _decompress(FILE* input, FILE* output, int has_explicit_cap, int unli
     }
 
     /* decompress */
+    in_st.input = input;
     out_st.output = output;
     out_st.written = (uint64_t)headerSize;
     out_st.max_bytes = effective_max;
     out_st.unlimited = unlimited;
     out_st.limit_exceeded = 0;
 
-    ret = blast(inf, input, outf, &out_st);
+    unsigned leftover_in_buf = 0;
+    ret = blast(inf, &in_st, outf, &out_st, &leftover_in_buf);
     if( out_st.limit_exceeded ) {
         PyErr_SetString(DatasusError, limit_reason);
         ret = -1;
@@ -323,11 +309,16 @@ static int _decompress(FILE* input, FILE* output, int has_explicit_cap, int unli
         goto _decompress_clean;
     }
 
-    /* see if there are any leftover bytes */
-    int n = 0;
-    while (fgetc(input) != EOF) n++;
-    if (n) {
+    /* see if there are any leftover bytes (either buffered or unread in FILE*) */
+    if (leftover_in_buf > 0 || fgetc(input) != EOF) {
         PyErr_SetString(DatasusError, "there are leftover bytes after decompression: check file integrity");
+        ret = -1;
+        goto _decompress_clean;
+    }
+    if (ferror(input)) {
+        PyErr_SetFromErrno(DatasusError);
+        ret = -1;
+        goto _decompress_clean;
     }
 
 _decompress_clean:
@@ -385,6 +376,33 @@ clean:
 }
 
 
+static void cleanup_temp_preserving_error(int fd, PyObject *filename) {
+    if (fd < 0 && filename == NULL) {
+        return;
+    }
+    PyObject *exc = PyErr_GetRaisedException();
+
+    PyObject *os_mod = PyImport_ImportModule("os");
+    if (os_mod != NULL) {
+        if (fd >= 0) {
+            PyObject *res = PyObject_CallMethod(os_mod, "close", "i", fd);
+            Py_XDECREF(res);
+            PyErr_Clear();
+        }
+        if (filename != NULL) {
+            PyObject *res = PyObject_CallMethod(os_mod, "unlink", "O", filename);
+            Py_XDECREF(res);
+            PyErr_Clear();
+        }
+        Py_DECREF(os_mod);
+    }
+    PyErr_Clear();
+
+    if (exc != NULL) {
+        PyErr_SetRaisedException(exc);
+    }
+}
+
 static PyObject *
 read_dbc(PyObject *self, PyObject *args, PyObject *kwds) {
     static char *kwlist[] = {"input_file", "max_output_bytes", NULL};
@@ -395,46 +413,100 @@ read_dbc(PyObject *self, PyObject *args, PyObject *kwds) {
     int         unlimited = 0;
     uint64_t    explicit_cap = 0;
 
+    FILE       *input = NULL;
+    FILE       *output = NULL;
+    int         output_fd = -1;
+    PyObject   *tempfile_mod = NULL;
+    PyObject   *mkstemp_res = NULL;
+    PyObject   *output_filename = NULL; /* borrowed from mkstemp_res */
+    PyObject   *dbf_mod = NULL;
+    PyObject   *dbf_cls = NULL;
+    PyObject   *load_key = NULL;
+    PyObject   *kwnames = NULL;
+
     if (!PyArg_ParseTupleAndKeywords(args, kwds, "s|O", kwlist, &input_file, &max_bytes_obj))
         return NULL;
 
     if (parse_max_output_bytes(max_bytes_obj, &has_explicit_cap, &unlimited, &explicit_cap) < 0)
         return NULL;
 
-    FILE *input = fopen(input_file, "rb");
-    if(input == NULL) {
+    input = fopen(input_file, "rb");
+    if (input == NULL) {
         PyErr_SetFromErrnoWithFilename(DatasusError, input_file);
         goto clean_read_dbc;
     }
 
-    PyObject* tempfile = PyImport_ImportModule("tempfile");
-    PyObject* mkstemp = PyObject_CallMethod(tempfile, "mkstemp", NULL);
+    tempfile_mod = PyImport_ImportModule("tempfile");
+    if (tempfile_mod == NULL) {
+        goto clean_read_dbc;
+    }
 
-    PyObject* output_file_desc = PyTuple_GetItem(mkstemp, 0);
-    PyObject* output_filename = PyTuple_GetItem(mkstemp, 1);
+    mkstemp_res = PyObject_CallMethod(tempfile_mod, "mkstemp", NULL);
+    if (mkstemp_res == NULL) {
+        goto clean_read_dbc;
+    }
 
-    int output_fd = (int) PyLong_AsLong(output_file_desc);
-    // PySys_WriteStdout("file descriptor: %d\n", output_fd);
+    if (!PyTuple_Check(mkstemp_res)) {
+        PyErr_SetString(DatasusError, "tempfile.mkstemp() returned an unexpected value");
+        goto clean_read_dbc;
+    }
+    if (!PyArg_ParseTuple(mkstemp_res, "iO", &output_fd, &output_filename)) {
+        goto clean_read_dbc;
+    }
 
-    FILE* output = fdopen(output_fd, "wb");
-    if(output == NULL) {
+    output = fdopen(output_fd, "wb");
+    if (output == NULL) {
+        PyErr_SetFromErrno(DatasusError);
+        goto clean_read_dbc;
+    }
+    output_fd = -1; /* owned by output FILE* now */
+
+    int ret = _decompress(input, output, has_explicit_cap, unlimited, explicit_cap);
+    int close_rc = fclose(output);
+    output = NULL;
+
+    if (ret != 0 || PyErr_Occurred()) {
+        goto clean_read_dbc;
+    }
+    if (close_rc != 0) {
         PyErr_SetFromErrno(DatasusError);
         goto clean_read_dbc;
     }
 
-    int ret = _decompress(input, output, has_explicit_cap, unlimited, explicit_cap);
-    if(ret != 0) {
-        result = NULL;
+    dbf_mod = PyImport_ImportModule("dbfread");
+    if (dbf_mod == NULL) {
         goto clean_read_dbc;
     }
 
-    PyObject* dbf = PyImport_ImportModule("dbfread");
-    PyObject* read_dbf = PyObject_CallMethod(dbf, "DBF", "O", output_filename);
-    
-    result = read_dbf;
+    dbf_cls = PyObject_GetAttrString(dbf_mod, "DBF");
+    if (dbf_cls == NULL) {
+        goto clean_read_dbc;
+    }
+
+    load_key = PyUnicode_FromString("load");
+    kwnames = (load_key != NULL) ? PyTuple_Pack(1, load_key) : NULL;
+    if (kwnames == NULL) {
+        goto clean_read_dbc;
+    }
+
+    PyObject *call_args[2] = { output_filename, Py_True };
+    result = PyObject_Vectorcall(dbf_cls, call_args, 1, kwnames);
 
 clean_read_dbc:
-    if(input) fclose(input);
+    if (input != NULL) {
+        fclose(input);
+    }
+    if (output != NULL) {
+        fclose(output);
+    }
+    cleanup_temp_preserving_error(output_fd, output_filename);
+
+    Py_XDECREF(kwnames);
+    Py_XDECREF(load_key);
+    Py_XDECREF(dbf_cls);
+    Py_XDECREF(dbf_mod);
+    Py_XDECREF(mkstemp_res);
+    Py_XDECREF(tempfile_mod);
 
     return result;
 }

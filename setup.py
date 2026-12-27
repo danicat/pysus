@@ -5,12 +5,8 @@ setup(
         Extension(
             name="datasus",
             sources=["datasus/decompress.c", "datasus/blast.c"],
+            depends=["datasus/blast.h"],
             language="c",
         ),
     ],
-    scripts=['scripts/dbc2dbf.py'],
-    install_requires=[
-        "dbfread>=2.0.7",
-    ]
 )
-

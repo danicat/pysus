@@ -309,10 +309,14 @@ class TestDecompressSecurity(unittest.TestCase):
 
         # Explicit disable (0) allows read_dbc() to finish decompression and invoke dbfread.DBF.
         opened_paths = []
+        observed_load = []
+        observed_sizes = []
         fake_dbfread = types.ModuleType("dbfread")
 
-        def _fake_dbf(path):
+        def _fake_dbf(path, load=False):
             opened_paths.append(path)
+            observed_load.append(load)
+            observed_sizes.append(os.path.getsize(path))
             return {"temp_path": path}
 
         fake_dbfread.DBF = _fake_dbf
@@ -321,7 +325,10 @@ class TestDecompressSecurity(unittest.TestCase):
         try:
             res = datasus.read_dbc(bomb_path, max_output_bytes=0)
             self.assertEqual(len(opened_paths), 1)
+            self.assertEqual(observed_load, [True])
+            self.assertEqual(observed_sizes, [32 + 1 + 200 * 518])
             self.assertEqual(res["temp_path"], opened_paths[0])
+            self.assertFalse(os.path.exists(opened_paths[0]))
         finally:
             if prev_mod is None:
                 sys.modules.pop("dbfread", None)
