@@ -1,3 +1,17 @@
+# Copyright 2026 Daniela Petruzalek
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import hashlib
 import os
 import struct
@@ -337,6 +351,26 @@ class TestDecompressSecurity(unittest.TestCase):
             for p in opened_paths:
                 if os.path.exists(p):
                     os.unlink(p)
+
+    def test_corrupt_compressed_stream_and_missing_input_fail_cleanly(self):
+        src = self._tmp("corrupt_stream.dbc")
+        dst = self._tmp("corrupt_stream.dbf")
+        header = bytearray(32)
+        header[0] = 0x03
+        struct.pack_into("<I", header, 4, 10)
+        struct.pack_into("<H", header, 8, 32)
+        struct.pack_into("<H", header, 10, 100)
+        # Invalid PKWare lit flag (0x63 > 1) forces blast() error -1.
+        with open(src, "wb") as fh:
+            fh.write(bytes(header) + b"\x00\x00\x00\x00\x63\x04")
+        with self.assertRaisesRegex(datasus.error, "error decompressing file"):
+            datasus.decompress(src, dst)
+
+        missing = self._tmp("does_not_exist.dbc")
+        with self.assertRaises(datasus.error):
+            datasus.decompress(missing, dst)
+        with self.assertRaises(datasus.error):
+            datasus.read_dbc(missing)
 
 
 if __name__ == "__main__":

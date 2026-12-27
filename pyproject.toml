@@ -10,6 +10,8 @@ authors = [
 ]
 description = "Utilities to read DATASUS (*.dbc) files"
 readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.14"
 dependencies = [
     "dbfread>=2.0.7",
@@ -18,13 +20,17 @@ classifiers = [
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.14",
     "Programming Language :: Python :: 3 :: Only",
-    "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
 ]
 
 [project.urls]
 "Homepage" = "https://github.com/danicat/pysus"
 "Bug Tracker" = "https://github.com/danicat/pysus/issues"
+
+[dependency-groups]
+dev = [
+    "pytest",
+]
 
 [tool.setuptools]
 packages = []
