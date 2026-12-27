@@ -37,15 +37,27 @@
 #include "blast.h"
 
 #define CHUNK 4096
+#define DBASE3_MAX_OUTPUT_BYTES (2ULL * 1024ULL * 1024ULL * 1024ULL) /* 2 GiB dBase III ceiling */
+#define MAX_EXPANSION_RATIO 100ULL
+#define DBF_MIN_HEADER_SIZE 32U
+#define DBF_HEADER_SLACK_BYTES 4096ULL
 
-static PyObject *decompress(PyObject *self, PyObject *args);
-static PyObject *read_dbc(PyObject *self, PyObject *args);
+struct out_state {
+    FILE     *output;
+    uint64_t  written;
+    uint64_t  max_bytes;
+    int       unlimited;
+    int       limit_exceeded;
+};
+
+static PyObject *decompress(PyObject *self, PyObject *args, PyObject *kwds);
+static PyObject *read_dbc(PyObject *self, PyObject *args, PyObject *kwds);
 
 static PyObject *DatasusError;
 
 static PyMethodDef DatasusMethods[] = {
-    {"decompress",  decompress, METH_VARARGS, "Decompress a DATASUS *.dbc file into a *.dbf"},
-    {"read_dbc",  read_dbc, METH_VARARGS, "Reads a DATASUS *.dbc file to memory"},
+    {"decompress",  (PyCFunction)(void(*)(void))decompress, METH_VARARGS | METH_KEYWORDS, "Decompress a DATASUS *.dbc file into a *.dbf"},
+    {"read_dbc",  (PyCFunction)(void(*)(void))read_dbc, METH_VARARGS | METH_KEYWORDS, "Reads a DATASUS *.dbc file to memory"},
     {NULL, NULL, 0, NULL}        /* Sentinel */
 };
 
@@ -77,6 +89,24 @@ PyInit_datasus(void)
         return NULL;
     }
 
+    PyObject *default_cap = PyLong_FromUnsignedLongLong(DBASE3_MAX_OUTPUT_BYTES);
+    if (default_cap == NULL || PyModule_AddObject(m, "DEFAULT_MAX_OUTPUT_BYTES", default_cap) < 0) {
+        Py_XDECREF(default_cap);
+        Py_XDECREF(DatasusError);
+        Py_CLEAR(DatasusError);
+        Py_DECREF(m);
+        return NULL;
+    }
+
+    PyObject *max_ratio = PyLong_FromUnsignedLongLong(MAX_EXPANSION_RATIO);
+    if (max_ratio == NULL || PyModule_AddObject(m, "MAX_EXPANSION_RATIO", max_ratio) < 0) {
+        Py_XDECREF(max_ratio);
+        Py_XDECREF(DatasusError);
+        Py_CLEAR(DatasusError);
+        Py_DECREF(m);
+        return NULL;
+    }
+
     return m;
 }
 
@@ -88,62 +118,206 @@ static unsigned inf(void *how, unsigned char **buf) {
     return fread(hold, 1, CHUNK, (FILE *)how);
 }
 
-/* Output file helper function */
-static int outf(void *how, unsigned char *buf, unsigned len) {
-    return fwrite(buf, 1, len, (FILE *)how) != len;
+/* Parse optional max_output_bytes: None = format-grounded guard, >0 = explicit cap, 0 = unlimited */
+static int parse_max_output_bytes(PyObject *obj, int *has_explicit_cap, int *unlimited, uint64_t *explicit_cap) {
+    *has_explicit_cap = 0;
+    *unlimited = 0;
+    *explicit_cap = 0;
+
+    if (obj == NULL || obj == Py_None) {
+        return 0;
+    }
+    if (!PyLong_Check(obj) || PyBool_Check(obj)) {
+        PyErr_SetString(PyExc_TypeError, "max_output_bytes must be a non-negative integer or None");
+        return -1;
+    }
+
+    PyObject *zero = PyLong_FromLong(0);
+    if (zero == NULL) {
+        return -1;
+    }
+    int is_neg = PyObject_RichCompareBool(obj, zero, Py_LT);
+    Py_DECREF(zero);
+    if (is_neg < 0) {
+        return -1;
+    }
+    if (is_neg == 1) {
+        PyErr_SetString(PyExc_ValueError, "max_output_bytes must be >= 0");
+        return -1;
+    }
+
+    unsigned long long val = PyLong_AsUnsignedLongLong(obj);
+    if (val == (unsigned long long)-1 && PyErr_Occurred()) {
+        if (PyErr_ExceptionMatches(PyExc_OverflowError)) {
+            PyErr_SetString(PyExc_ValueError, "max_output_bytes exceeds 64-bit unsigned integer range");
+        }
+        return -1;
+    }
+
+    *has_explicit_cap = 1;
+    if (val == 0) {
+        *unlimited = 1;
+    } else {
+        *explicit_cap = (uint64_t)val;
+    }
+    return 0;
 }
 
-static int _decompress(FILE* input, FILE* output) {
-    unsigned char rawHeader[2];
-    uint16_t      headerSize = 0;
-    unsigned char *buf = 0;
-    int           ret = -1;
+/* Output file helper function with format-grounded / configurable CWE-409 cap */
+static int outf(void *how, unsigned char *buf, unsigned len) {
+    struct out_state *st = (struct out_state *)how;
+
+    if (!st->unlimited) {
+        if ((uint64_t)len > st->max_bytes || st->written > st->max_bytes - (uint64_t)len) {
+            st->limit_exceeded = 1;
+            return 1;
+        }
+    }
+    if (fwrite(buf, 1, len, st->output) != len) {
+        return 1;
+    }
+    st->written += (uint64_t)len;
+    return 0;
+}
+
+static int _decompress(FILE* input, FILE* output, int has_explicit_cap, int unlimited, uint64_t explicit_cap) {
+    unsigned char    rawHeader[2] = {0, 0};
+    uint16_t         headerSize = 0;
+    unsigned char   *buf = NULL;
+    int              ret = -1;
+    uint64_t         input_size = 0;
+    uint64_t         effective_max = 0;
+    const char      *limit_reason = "decompressed output exceeds maximum allowed size";
+    struct out_state out_st;
+
+    /* Determine compressed input file size for expansion-ratio guard */
+    if( fseek(input, 0, SEEK_END) != 0 ) {
+        PyErr_SetFromErrno(DatasusError);
+        goto _decompress_clean;
+    }
+    long end_pos = ftell(input);
+    if( end_pos < 0 ) {
+        PyErr_SetFromErrno(DatasusError);
+        goto _decompress_clean;
+    }
+    input_size = (uint64_t)end_pos;
 
     /* Process file header - skip 8 bytes */
-    if( fseek(input, 8, SEEK_SET) ) {
+    if( fseek(input, 8, SEEK_SET) != 0 ) {
         PyErr_SetFromErrno(DatasusError);
         goto _decompress_clean;
     }
 
     /* Reads two bytes from the header = header size */
-    fread(rawHeader, 2, 1, input);
-    if( ferror(input) ) {
-        PyErr_SetFromErrno(DatasusError);
+    if( fread(rawHeader, 1, 2, input) != 2 ) {
+        if( ferror(input) ) {
+            PyErr_SetFromErrno(DatasusError);
+        } else {
+            PyErr_SetString(DatasusError, "truncated dbc file: unable to read header size");
+        }
         goto _decompress_clean;
     }
 
     /* Platform independent code (header size is stored in little endian format) */
-    headerSize = rawHeader[0] + (rawHeader[1] << 8);
+    headerSize = (uint16_t)rawHeader[0] | ((uint16_t)rawHeader[1] << 8);
+    if( headerSize == 0 ) {
+        PyErr_SetString(DatasusError, "invalid dbc file: header size is 0");
+        goto _decompress_clean;
+    }
+    if( headerSize < DBF_MIN_HEADER_SIZE ) {
+        PyErr_SetString(DatasusError, "invalid dbc file: header size smaller than 32-byte DBF header");
+        goto _decompress_clean;
+    }
     
     /* Reset file pointer */
-    rewind(input);
+    if( fseek(input, 0, SEEK_SET) != 0 ) {
+        PyErr_SetFromErrno(DatasusError);
+        goto _decompress_clean;
+    }
 
     buf = (unsigned char*) malloc(headerSize);
     if( buf == NULL ) {
-        PyErr_SetString(DatasusError, "not enough memory\n");
+        PyErr_SetString(DatasusError, "not enough memory");
         goto _decompress_clean;
     }
 
-    fread(buf, 1, headerSize, input);
-    if( ferror(input) ) {
-        PyErr_SetFromErrno(DatasusError);
+    if( fread(buf, 1, headerSize, input) != headerSize ) {
+        if( ferror(input) ) {
+            PyErr_SetFromErrno(DatasusError);
+        } else {
+            PyErr_SetString(DatasusError, "truncated dbc file: header shorter than declared size");
+        }
         goto _decompress_clean;
     }
 
-    fwrite(buf, 1, headerSize, output);
-    if( ferror(output) ) {
-        PyErr_SetFromErrno(DatasusError);
+    /* Compute output bound before writing any bytes */
+    if( !unlimited ) {
+        if( has_explicit_cap ) {
+            effective_max = explicit_cap;
+            limit_reason = "decompressed output exceeds max_output_bytes limit";
+        } else {
+            /* 1) 2 GiB dBase III ceiling */
+            effective_max = DBASE3_MAX_OUTPUT_BYTES;
+            limit_reason = "decompressed output exceeds 2 GiB dBase III ceiling";
+
+            /* 2) DBF header self-consistency bound: header + num_records * record_len + slack */
+            uint32_t num_records = (uint32_t)buf[4]
+                                 | ((uint32_t)buf[5] << 8)
+                                 | ((uint32_t)buf[6] << 16)
+                                 | ((uint32_t)buf[7] << 24);
+            uint16_t record_len = (uint16_t)buf[10]
+                                | ((uint16_t)buf[11] << 8);
+            uint64_t data_bytes = (uint64_t)num_records * (uint64_t)record_len;
+            uint64_t dbf_bound = (uint64_t)headerSize + data_bytes + DBF_HEADER_SLACK_BYTES;
+            if( dbf_bound < effective_max ) {
+                effective_max = dbf_bound;
+                limit_reason = "decompressed output exceeds DBF header declared size";
+            }
+
+            /* 3) 100x expansion-ratio guard against compressed input file size */
+            uint64_t ratio_bound = (input_size > UINT64_MAX / MAX_EXPANSION_RATIO)
+                                 ? UINT64_MAX
+                                 : (input_size * MAX_EXPANSION_RATIO);
+            if( ratio_bound < effective_max ) {
+                effective_max = ratio_bound;
+                limit_reason = "decompressed output exceeds 100x expansion ratio limit";
+            }
+        }
+
+        if( (uint64_t)headerSize > effective_max ) {
+            PyErr_SetString(DatasusError, limit_reason);
+            goto _decompress_clean;
+        }
+    }
+
+    if( fwrite(buf, 1, headerSize, output) != headerSize ) {
+        if( ferror(output) ) {
+            PyErr_SetFromErrno(DatasusError);
+        } else {
+            PyErr_SetString(DatasusError, "short write while writing dbf header");
+        }
         goto _decompress_clean;
     }
 
     /* Jump to the data (Skip CRC32) */
-    if( fseek(input, headerSize + 4, SEEK_SET) ) {
+    if( fseek(input, (long)headerSize + 4L, SEEK_SET) != 0 ) {
         PyErr_SetFromErrno(DatasusError);
         goto _decompress_clean;
     }
 
     /* decompress */
-    ret = blast(inf, input, outf, output);
+    out_st.output = output;
+    out_st.written = (uint64_t)headerSize;
+    out_st.max_bytes = effective_max;
+    out_st.unlimited = unlimited;
+    out_st.limit_exceeded = 0;
+
+    ret = blast(inf, input, outf, &out_st);
+    if( out_st.limit_exceeded ) {
+        PyErr_SetString(DatasusError, limit_reason);
+        ret = -1;
+        goto _decompress_clean;
+    }
     if(ret != 0) {
         PyErr_SetString(DatasusError, "error decompressing file: make sure file is downloaded in binary mode and try again");
         goto _decompress_clean;
@@ -169,13 +343,21 @@ _decompress_clean:
     Please provide fully qualified names, including file extension.
  */
 static PyObject *
-decompress(PyObject *self, PyObject *args) {
+decompress(PyObject *self, PyObject *args, PyObject *kwds) {
+    static char *kwlist[] = {"input_file", "output_file", "max_output_bytes", NULL};
     FILE       *input = 0, *output = 0;
     const char *input_file;
     const char *output_file;
-    int        result = -1;
+    PyObject   *max_bytes_obj = NULL;
+    int         has_explicit_cap = 0;
+    int         unlimited = 0;
+    uint64_t    explicit_cap = 0;
+    int         result = -1;
 
-    if (!PyArg_ParseTuple(args, "ss", &input_file, &output_file))
+    if (!PyArg_ParseTupleAndKeywords(args, kwds, "ss|O", kwlist, &input_file, &output_file, &max_bytes_obj))
+        return NULL;
+
+    if (parse_max_output_bytes(max_bytes_obj, &has_explicit_cap, &unlimited, &explicit_cap) < 0)
         return NULL;
 
     input = fopen(input_file, "rb");
@@ -190,21 +372,33 @@ decompress(PyObject *self, PyObject *args) {
         goto clean;
     }
 
-    result = _decompress(input, output);
+    result = _decompress(input, output, has_explicit_cap, unlimited, explicit_cap);
 
 clean:
     if(input) fclose(input);
     if(output) fclose(output);
+
+    if (PyErr_Occurred())
+        return NULL;
 
     return Py_BuildValue("i", result);
 }
 
 
 static PyObject *
-read_dbc(PyObject *self, PyObject *args) {
-    PyObject *result = NULL;
-    const char* input_file;
-    if (!PyArg_ParseTuple(args, "s", &input_file))
+read_dbc(PyObject *self, PyObject *args, PyObject *kwds) {
+    static char *kwlist[] = {"input_file", "max_output_bytes", NULL};
+    PyObject   *result = NULL;
+    const char *input_file;
+    PyObject   *max_bytes_obj = NULL;
+    int         has_explicit_cap = 0;
+    int         unlimited = 0;
+    uint64_t    explicit_cap = 0;
+
+    if (!PyArg_ParseTupleAndKeywords(args, kwds, "s|O", kwlist, &input_file, &max_bytes_obj))
+        return NULL;
+
+    if (parse_max_output_bytes(max_bytes_obj, &has_explicit_cap, &unlimited, &explicit_cap) < 0)
         return NULL;
 
     FILE *input = fopen(input_file, "rb");
@@ -228,7 +422,7 @@ read_dbc(PyObject *self, PyObject *args) {
         goto clean_read_dbc;
     }
 
-    int ret = _decompress(input, output);
+    int ret = _decompress(input, output, has_explicit_cap, unlimited, explicit_cap);
     if(ret != 0) {
         result = NULL;
         goto clean_read_dbc;
